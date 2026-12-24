@@ -1,10 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import * as cheerio from 'cheerio';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import type {
   BrowseResponse,
   PublicResourceItem,
@@ -875,8 +875,39 @@ app.post('/api/analyze', async (req, res) => {
 
 // Vite dev middleware vs static production serving
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const candidateDistDir = fs.existsSync(path.join(__dirname, 'assets'))
+    ? __dirname
+    : path.resolve(__dirname, 'dist');
+  const hasDistBuild =
+    fs.existsSync(path.join(candidateDistDir, 'index.html')) &&
+    fs.existsSync(path.join(candidateDistDir, 'assets'));
+  const isBundledServer = path.basename(__filename) === 'server.js';
+  const useProductionStatic =
+    hasDistBuild && (process.env.NODE_ENV === 'production' || isBundledServer);
+
+  if (useProductionStatic) {
+    app.use(
+      express.static(candidateDistDir, {
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API 엔드포인트를 찾을 수 없습니다.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(candidateDistDir, 'index.html'));
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
+      root: __dirname,
       server: {
         middlewareMode: true,
         hmr: process.env.DISABLE_HMR !== 'true',
@@ -884,12 +915,6 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname);
-    app.use(express.static(distPath));
-    app.get('*', (_, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
