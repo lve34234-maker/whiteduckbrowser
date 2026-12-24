@@ -75,6 +75,26 @@ export interface PublicResourceItem {
   blockReason?: string;
 }
 
+export interface YouTubeVideoItem {
+  videoId: string;
+  title: string;
+  channel: string;
+  views: string;
+  published: string;
+  duration: string;
+  thumbnail: string;
+  description: string;
+}
+
+export interface YouTubeViewData {
+  mode: 'feed' | 'watch';
+  query: string;
+  videos: YouTubeVideoItem[];
+  activeVideoId?: string;
+  activeTitle?: string;
+  activeChannel?: string;
+}
+
 export interface BrowseResponse {
   finalUrl: string;
   originalUrl: string;
@@ -85,6 +105,12 @@ export interface BrowseResponse {
   contentType: string;
   title: string;
   description: string;
+  ogImage?: string;
+  allowsFraming?: boolean;
+  isDynamicSpa?: boolean;
+  challengeDetected?: boolean;
+  challengeProvider?: string;
+  youtubeData?: YouTubeViewData;
   redirectChain: string[];
   sanitizedHtml: string;
   publicHtml: string;
@@ -172,6 +198,8 @@ export interface InspectResponse {
   responseTimeMs: number | null;
   grade: 'A+' | 'A' | 'B' | 'C' | 'D' | 'F';
   score: number;
+  challengeDetected?: boolean;
+  challengeProvider?: string;
   summaryCounts: {
     pass: number;
     warn: number;
@@ -280,4 +308,5 @@ export interface ShieldPreferences {
   cookieBlockEnabled: boolean;
   strictNoScript: boolean;
   safeReaderDefault: boolean;
+  safeSearch: '1' | '-1' | '-2';
 }

@@ -18,6 +18,8 @@ import {
   Sun,
   AlertTriangle,
   LayoutDashboard,
+  ExternalLink,
+  Search,
 } from 'lucide-react';
 import type {
   AiAnalysisReport,
@@ -37,12 +39,13 @@ import { IpDomainDashboard } from './components/IpDomainDashboard';
 import { BlockedLogView } from './components/BlockedLogView';
 import { HistoryBookmarksView } from './components/HistoryBookmarksView';
 import { SiteDetailWindow, type DetailWindowTab } from './components/SiteDetailWindow';
+import { YouTubePrivacyView } from './components/YouTubePrivacyView';
 
 type WorkspaceView = 'browser' | 'dashboard' | 'logs' | 'history';
 
 const STORAGE_KEYS = {
   theme: 'wh_theme',
-  prefs: 'wh_shield_prefs',
+  prefs: 'wh_shield_prefs_v2',
   bookmarks: 'wh_bookmarks',
   history: 'wh_history',
   logs: 'wh_blocked_logs',
@@ -51,8 +54,9 @@ const STORAGE_KEYS = {
 const DEFAULT_PREFS: ShieldPreferences = {
   adBlockEnabled: true,
   cookieBlockEnabled: true,
-  strictNoScript: true,
+  strictNoScript: false,
   safeReaderDefault: false,
+  safeSearch: '-1',
 };
 
 function createNewTab(id?: string): BrowserTab {
@@ -117,6 +121,8 @@ export default function App() {
   // Floating New Window state
   const [detailWindowOpen, setDetailWindowOpen] = useState<boolean>(false);
   const [detailWindowTab, setDetailWindowTab] = useState<DetailWindowTab>('ai');
+  const [forceIframeUrl, setForceIframeUrl] = useState<string>('');
+  const [preferLiveFrame, setPreferLiveFrame] = useState<boolean>(true);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const shieldContainerRef = useRef<HTMLDivElement | null>(null);
@@ -250,7 +256,7 @@ export default function App() {
       });
 
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`);
+        const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}&kp=${encodeURIComponent(preferences.safeSearch || '-1')}`);
         const data = (await res.json()) as SearchResponse & { error?: string };
         if (!res.ok || data.error) {
           throw new Error(data.error || '검색 실패');
@@ -264,7 +270,7 @@ export default function App() {
         }));
       }
     },
-    [activeTabId, updateTab]
+    [activeTabId, preferences.safeSearch, updateTab]
   );
 
   const handleNavigate = useCallback(
@@ -301,6 +307,7 @@ export default function App() {
           url: target,
           adBlock: String(preferences.adBlockEnabled),
           cookieBlock: String(preferences.cookieBlockEnabled),
+          strictNoScript: String(preferences.strictNoScript),
         });
         const res = await fetch(`/api/browse?${params.toString()}`);
         const data = (await res.json()) as BrowseResponse & { error?: string };
@@ -356,7 +363,7 @@ export default function App() {
         }));
       }
     },
-    [activeTabId, preferences.adBlockEnabled, preferences.cookieBlockEnabled, preferences.safeReaderDefault, runInspectForUrl, updateTab]
+    [activeTabId, preferences.adBlockEnabled, preferences.cookieBlockEnabled, preferences.strictNoScript, preferences.safeReaderDefault, runInspectForUrl, updateTab]
   );
 
   // Listen for safe link clicks from sandboxed iframe (opaque origin postMessage)
@@ -482,8 +489,12 @@ export default function App() {
     });
   };
 
-  const handleTogglePreference = (key: keyof ShieldPreferences) => {
+  const handleTogglePreference = (key: 'adBlockEnabled' | 'cookieBlockEnabled' | 'strictNoScript' | 'safeReaderDefault') => {
     setPreferences((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const handleSetSafeSearch = (value: ShieldPreferences['safeSearch']) => {
+    setPreferences((prev) => ({ ...prev, safeSearch: value }));
   };
 
   const isBookmarked = Boolean(
@@ -796,6 +807,7 @@ export default function App() {
                   onClose={() => setShieldOpen(false)}
                   preferences={preferences}
                   onTogglePreference={handleTogglePreference}
+                  onSetSafeSearch={handleSetSafeSearch}
                   browseData={activeTab?.browseData ?? null}
                   onOpenDetailWindow={(tab) => void handleOpenDetailWindow(tab)}
                 />
@@ -872,43 +884,71 @@ export default function App() {
                 {!activeTab.loading && activeTab.browseData && (
                   <div className="flex-1 flex flex-col min-h-0">
                     {/* Subtle Inline Security Context Strip */}
-                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-1.5 bg-slate-100/90 dark:bg-[#11161D] border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 shrink-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-1.5 bg-slate-100/90 dark:bg-[#11161D] border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 shrink-0 min-w-0">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                        <span className="font-mono font-medium text-slate-800 dark:text-slate-200 truncate max-w-[180px]">
                           {activeTab.browseData.hostname}
                         </span>
                         <span aria-hidden="true">·</span>
-                        <span className="tabular-nums text-emerald-700 dark:text-emerald-400">
-                          광고 {activeTab.browseData.shieldStats.adsBlocked} · 추적기 {activeTab.browseData.shieldStats.trackersBlocked} · 쿠키 {activeTab.browseData.shieldStats.cookiesStripped} 차단
+                        <span className="tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          광고 {activeTab.browseData.shieldStats.adsBlocked} · 추적 {activeTab.browseData.shieldStats.trackersBlocked} · 쿠키 {activeTab.browseData.shieldStats.cookiesStripped} 차단
                         </span>
                         {activeTab.inspectData?.ipInfo?.ip && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">
+                            <span className="font-mono tabular-nums whitespace-nowrap">
                               IP {activeTab.inspectData.ipInfo.ip}
                             </span>
                           </>
                         )}
                       </div>
-                      <div className="flex items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 shrink-0">
+                        {!activeTab.browseData.youtubeData && activeTab.browseData.allowsFraming && (
+                          <button
+                            type="button"
+                            onClick={() => setPreferLiveFrame((v) => !v)}
+                            className={`whitespace-nowrap cursor-pointer transition-colors ${
+                              preferLiveFrame && !activeTab.readerMode
+                                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                : 'hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            {preferLiveFrame ? '실시간 화면 (차단 HTML로 전환)' : '차단 HTML (실시간으로 전환)'}
+                          </button>
+                        )}
+                        <a
+                          href={activeTab.browseData.finalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap"
+                        >
+                          원본 새 탭
+                        </a>
                         <button
                           type="button"
                           onClick={() => void handleOpenDetailWindow('resources')}
-                          className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer"
+                          className="hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer whitespace-nowrap"
                         >
-                          공개 코드·파일 구조
+                          공개 코드
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleOpenDetailWindow('ai')}
-                          className="font-medium text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                          className="font-medium text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer whitespace-nowrap"
                         >
-                          AI 취약점 분석
+                          AI 분석
                         </button>
                       </div>
                     </div>
 
-                    {activeTab.readerMode || !activeTab.browseData.sanitizedHtml ? (
+                    {activeTab.browseData.youtubeData ? (
+                      <div className="flex-1 overflow-y-auto">
+                        <YouTubePrivacyView
+                          data={activeTab.browseData.youtubeData}
+                          onNavigate={(url) => void handleNavigate(url)}
+                        />
+                      </div>
+                    ) : activeTab.readerMode || !activeTab.browseData.sanitizedHtml ? (
                       <div className="flex-1 overflow-y-auto px-6 py-10 bg-white dark:bg-[#0D1117]">
                         <article className="max-w-3xl mx-auto space-y-5">
                           <div className="space-y-2 pb-4 border-b border-slate-200 dark:border-slate-800">
@@ -932,12 +972,155 @@ export default function App() {
                           )}
                         </article>
                       </div>
+                    ) : activeTab.browseData.challengeDetected ? (
+                      <div className="flex-1 overflow-y-auto px-6 py-12 bg-slate-50 dark:bg-[#0D1117]">
+                        <div className="max-w-2xl mx-auto rounded-xl bg-white dark:bg-[#161B22] border border-amber-500/35 p-6 space-y-5">
+                          <div className="flex items-start gap-3">
+                            <ShieldOff className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
+                            <div className="space-y-1 min-w-0">
+                              <div className="text-xs font-mono text-amber-600 dark:text-amber-400">
+                                {activeTab.browseData.challengeProvider || '보안 확인 / 봇 차단 응답'}
+                                {activeTab.browseData.statusCode ? ` · HTTP ${activeTab.browseData.statusCode}` : ''}
+                              </div>
+                              <h1 className="text-xl font-semibold text-slate-900 dark:text-white break-all">
+                                {activeTab.browseData.hostname}
+                              </h1>
+                              <p className="text-xs font-mono text-slate-500 dark:text-slate-400 break-all">
+                                {activeTab.browseData.finalUrl}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="p-4 rounded-lg bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 leading-relaxed space-y-1.5">
+                            <p>
+                              이 사이트는 서버 프록시(데이터센터 IP) 요청을 자동화 트래픽으로 판단해 <strong>보안 확인 화면(&quot;Just a moment...&quot;)</strong>을 반환했습니다.
+                            </p>
+                            <p className="text-slate-500 dark:text-slate-400">
+                              화이트햇 브라우저는 보안 확인·캡차(Turnstile/WAF)를 자동으로 우회하지 않습니다. 일반 브라우저 새 탭에서 열면 대부분 정상 접속되며, 참고로 표시된 보안 헤더 등급은 원본 페이지가 아닌 방화벽 응답 기준일 수 있습니다.
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <a
+                              href={activeTab.browseData.finalUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>새 브라우저 탭에서 원본 열기</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => void handleSearch(`${activeTab.browseData!.hostname} ${activeTab.browseData!.finalUrl.split('/').filter(Boolean).slice(2).join(' ')}`.trim())}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1117] hover:border-emerald-500 text-slate-800 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                            >
+                              <Search className="w-3.5 h-3.5" />
+                              <span>DuckDuckGo에서 관련 정보 검색</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void runInspectForUrl(activeTab.browseData!.finalUrl, activeTab.id, true)}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors cursor-pointer"
+                            >
+                              <LayoutDashboard className="w-3.5 h-3.5" />
+                              <span>IP·도메인·DNS 정보 보기</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : activeTab.browseData.isDynamicSpa && forceIframeUrl !== activeTab.browseData.finalUrl ? (
+                      <div className="flex-1 overflow-y-auto px-6 py-12 bg-slate-50 dark:bg-[#0D1117]">
+                        <div className="max-w-2xl mx-auto rounded-xl bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 overflow-hidden">
+                          {activeTab.browseData.ogImage && (
+                            <div className="w-full h-48 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 overflow-hidden flex items-center justify-center">
+                              <img
+                                src={activeTab.browseData.ogImage}
+                                alt={activeTab.browseData.title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                                onError={(e) => {
+                                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                                }}
+                              />
+                            </div>
+                          )}
+                          <div className="p-6 space-y-5">
+                            <div className="space-y-1.5">
+                              <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                                {activeTab.browseData.hostname}
+                                {activeTab.inspectData?.ipInfo?.ip ? ` · IP ${activeTab.inspectData.ipInfo.ip}` : ''}
+                                {activeTab.inspectData ? ` · 보안 등급 ${activeTab.inspectData.grade}` : ''}
+                              </div>
+                              <h1 className="text-xl font-semibold text-slate-900 dark:text-white">
+                                {activeTab.browseData.title}
+                              </h1>
+                              {activeTab.browseData.description && (
+                                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                                  {activeTab.browseData.description}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                              이 사이트는 자체 보안 정책(<strong>iframe 차단 · CORS</strong>)과 동적 JavaScript API에 의존하는 웹 애플리케이션입니다. 샌드박스 내부에서는 본문이 비어 보일 수 있으므로 아래 방식으로 바로 탐색하거나 보안 분석을 확인하세요.
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <a
+                                href={activeTab.browseData.finalUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium transition-colors"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>새 브라우저 탭에서 원본 열기</span>
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => void handleSearch(`site:${activeTab.browseData!.hostname}`)}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0D1117] hover:border-emerald-500 text-slate-800 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                              >
+                                <Search className="w-3.5 h-3.5" />
+                                <span>DuckDuckGo에서 내부 페이지 검색</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleOpenDetailWindow('ai')}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition-colors cursor-pointer"
+                              >
+                                <span>AI 한글 보안 진단 열기</span>
+                              </button>
+                            </div>
+
+                            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                              <span>IP·도메인·DNS·TLS 정보는 이미 수집되어 있습니다.</span>
+                              <button
+                                type="button"
+                                onClick={() => setForceIframeUrl(activeTab.browseData!.finalUrl)}
+                                className="underline hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                              >
+                                그래도 샌드박스 HTML 미리보기
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : activeTab.browseData.allowsFraming && preferLiveFrame && !preferences.strictNoScript ? (
+                      <iframe
+                        key={`live-${activeTab.browseData.finalUrl}`}
+                        title={activeTab.browseData.title}
+                        src={activeTab.browseData.finalUrl}
+                        sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+                        referrerPolicy="no-referrer"
+                        className="flex-1 w-full bg-white border-0"
+                      />
                     ) : (
                       <iframe
                         ref={iframeRef}
                         title={activeTab.browseData.title}
                         srcDoc={activeTab.browseData.sanitizedHtml}
-                        sandbox="allow-scripts"
+                        sandbox="allow-scripts allow-forms"
                         referrerPolicy="no-referrer"
                         className="flex-1 w-full bg-white border-0"
                       />

@@ -178,10 +178,27 @@ export const IpDomainDashboard: React.FC<IpDomainDashboardProps> = ({
             </button>
           </div>
 
+          {/* Challenge Notice Banner */}
+          {data.challengeDetected && (
+            <div className="flex items-start gap-3 px-4 py-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  {data.challengeProvider || 'WAF / 봇 차단'} 보안 확인 응답이 감지되었습니다
+                </div>
+                <p className="text-amber-700/90 dark:text-amber-300/80 leading-relaxed">
+                  서버에서 요청한 페이지가 실제 본문이 아닌 봇 확인 페이지로 응답되었습니다. 아래의 보안 등급, HTTP 헤더, 쿠키 결과는 원본 웹페이지가 아닌 앞단 보호 서비스 응답 기준이므로 참고용으로만 확인하세요. (IP · DNS · RDAP · TLS 정보는 정상 수집됩니다.)
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* 4-Column Summary Strip (Single Elevation) */}
           <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#161B22] divide-y lg:divide-y-0 divide-x divide-slate-200 dark:divide-slate-800">
             <div className="p-5 space-y-1">
-              <div className="text-xs text-slate-500 dark:text-slate-400">보안 설정 등급</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                {data.challengeDetected ? '응답 등급 (보안 확인 페이지 기준)' : '보안 설정 등급'}
+              </div>
               <div className="flex items-baseline gap-2">
                 <span className={`text-3xl font-semibold font-mono tabular-nums ${gradeColor(data.grade)}`}>
                   {data.grade}

@@ -6,7 +6,8 @@ interface ShieldPopoverProps {
   open: boolean;
   onClose: () => void;
   preferences: ShieldPreferences;
-  onTogglePreference: (key: keyof ShieldPreferences) => void;
+  onTogglePreference: (key: 'adBlockEnabled' | 'cookieBlockEnabled' | 'strictNoScript' | 'safeReaderDefault') => void;
+  onSetSafeSearch: (value: ShieldPreferences['safeSearch']) => void;
   browseData: BrowseResponse | null;
   onOpenDetailWindow: (tab: 'ai' | 'resources' | 'headers' | 'blocked') => void;
 }
@@ -16,6 +17,7 @@ export const ShieldPopover: React.FC<ShieldPopoverProps> = ({
   onClose,
   preferences,
   onTogglePreference,
+  onSetSafeSearch,
   browseData,
   onOpenDetailWindow,
 }) => {
@@ -88,6 +90,11 @@ export const ShieldPopover: React.FC<ShieldPopoverProps> = ({
             desc: 'Set-Cookie 제거 및 추적 픽셀·분석기 차단',
           },
           {
+            key: 'strictNoScript' as const,
+            title: '스크립트 전체 차단 (고급)',
+            desc: '켬: 최대 보안 / 끔: 동적 웹페이지 정상 렌더링',
+          },
+          {
             key: 'safeReaderDefault' as const,
             title: '클린 리더 모드 기본값',
             desc: '웹페이지를 순수 본문 위주로 안전하게 표시',
@@ -118,6 +125,32 @@ export const ShieldPopover: React.FC<ShieldPopoverProps> = ({
             </div>
           );
         })}
+        {/* DuckDuckGo SafeSearch Level */}
+        <div className="px-4 py-3 space-y-2">
+          <div className="text-sm font-medium text-slate-800 dark:text-slate-200">
+            DuckDuckGo 세이프서치
+          </div>
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#0D1117]">
+            {[
+              { value: '1' as const, label: '엄격' },
+              { value: '-1' as const, label: '보통' },
+              { value: '-2' as const, label: '끄기' },
+            ].map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => onSetSafeSearch(opt.value)}
+                className={`py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                  preferences.safeSearch === opt.value
+                    ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       {/* Top blocked domains preview */}

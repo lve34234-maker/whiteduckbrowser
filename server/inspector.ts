@@ -14,6 +14,7 @@ import {
   assertPublicHostname,
   auditSecurityHeaders,
   classifyResourceUrl,
+  detectChallengePage,
   extractRootDomain,
   fetchSafeUrl,
   isPrivateOrReservedIp,
@@ -497,6 +498,12 @@ export async function runSiteInspection(rawUrl: string): Promise<InspectResponse
     forms: htmlSignals.forms,
   });
 
+  const challenge = detectChallengePage(
+    fetchResult?.response.status ?? null,
+    rawHeaders,
+    fetchResult?.bodyText || ''
+  );
+
   return {
     url: targetUrl.toString(),
     finalUrl,
@@ -507,6 +514,8 @@ export async function runSiteInspection(rawUrl: string): Promise<InspectResponse
     responseTimeMs: fetchResult?.responseTimeMs ?? null,
     grade,
     score,
+    challengeDetected: challenge.detected,
+    challengeProvider: challenge.provider || undefined,
     summaryCounts,
     ipInfo,
     dns: dnsRecords,

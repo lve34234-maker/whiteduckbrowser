@@ -2,8 +2,8 @@ import dns from 'dns/promises';
 import net from 'net';
 import type { CookieAuditItem, HeaderAuditItem, BlockedItem } from '../src/types.js';
 
-export const REQUEST_TIMEOUT_MS = 10_000;
-export const MAX_RESPONSE_BYTES = 2.5 * 1024 * 1024; // 2.5 MB
+export const REQUEST_TIMEOUT_MS = 12_000;
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
 export const MAX_REDIRECTS = 5;
 
 const USER_AGENT =
@@ -25,7 +25,7 @@ export const AD_DOMAIN_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /(^|\.)casalemedia\.com$/i, reason: 'Index Exchange 광고' },
   { pattern: /(^|\.)amazon-adsystem\.com$/i, reason: 'Amazon 광고 시스템' },
   { pattern: /(^|\.)adfit\.kakao\.com$/i, reason: '카카오 AdFit 광고' },
-  { pattern: /(^|\.)t1\.daumcdn\.net$/i, reason: 'Daum 광고/리소스 CDN' },
+  { pattern: /(^|\.)t1\.daumcdn\.net$/i, reason: '' }, // checked specifically via path so core CSS/JS loads
   { pattern: /(^|\.)ads-twitter\.com$/i, reason: 'X(Twitter) 광고 네트워크' },
   { pattern: /(^|\.)popads\.net$/i, reason: 'PopAds 팝업 광고' },
   { pattern: /(^|\.)propellerads\.com$/i, reason: 'PropellerAds 광고' },
@@ -104,7 +104,10 @@ export function classifyResourceUrl(rawUrl: string): { category: 'ad' | 'tracker
   const fullPath = (parsed.pathname + parsed.search).toLowerCase();
 
   // Specific path-based matches for multi-purpose domains
-  if (host.endsWith('naver.com') && (fullPath.includes('wcs') || fullPath.includes('nam/ad') || host.includes('siape') || host.includes('ad.'))) {
+  if (host.endsWith('t1.daumcdn.net') && (fullPath.includes('/adfit') || fullPath.includes('/kas/') || fullPath.includes('/display'))) {
+    return { category: 'ad', domain: host, reason: '카카오/다음 광고 리소스' };
+  }
+  if (host.endsWith('naver.com') && (fullPath.includes('wcs') || fullPath.includes('nam/ad') || fullPath.includes('glad') || host.includes('siape') || host.includes('ad.'))) {
     return { category: 'ad', domain: host, reason: '네이버 광고/로그 스크립트' };
   }
   if (host.endsWith('facebook.com') && (fullPath.includes('/tr') || fullPath.includes('pixel'))) {
@@ -350,12 +353,25 @@ export async function fetchSafeUrl(
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    const bodyText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
-
     const headersMap: Record<string, string> = {};
     response.headers.forEach((value, key) => {
       headersMap[key.toLowerCase()] = value;
     });
+
+    // Decode with charset awareness (supports legacy Korean EUC-KR / CP949 pages)
+    const contentTypeHeader = headersMap['content-type'] || '';
+    const charsetMatch = contentTypeHeader.match(/charset\s*=\s*["']?([^;"'\s]+)/i);
+    let bodyText: string;
+    const detectedCharset = (charsetMatch?.[1] || '').toLowerCase();
+    if (detectedCharset === 'euc-kr' || detectedCharset === 'ks_c_5601-1987' || detectedCharset === 'cp949') {
+      try {
+        bodyText = new TextDecoder('euc-kr', { fatal: false }).decode(merged);
+      } catch {
+        bodyText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+      }
+    } else {
+      bodyText = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+    }
 
     const getSetCookie = (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
     const setCookies: string[] = typeof getSetCookie === 'function'
@@ -543,4 +559,45 @@ export function aggregateBlockedItems(items: Array<{ domain: string; category: '
     }
   }
   return Array.from(map.values()).sort((a, b) => b.count - a.count);
+}
+
+export function detectChallengePage(
+  statusCode: number | null,
+  headers: Record<string, string>,
+  bodyText: string
+): { detected: boolean; provider: string | null } {
+  const cfMitigated = (headers['cf-mitigated'] || '').toLowerCase();
+  const serverHdr = (headers['server'] || '').toLowerCase();
+  const sample = bodyText.slice(0, 12_000).toLowerCase();
+
+  if (
+    cfMitigated.includes('challenge') ||
+    (sample.includes('just a moment...') && (sample.includes('cloudflare') || sample.includes('_cf_chl_opt') || sample.includes('turnstile'))) ||
+    sample.includes('attention required! | cloudflare') ||
+    sample.includes('cf-browser-verification')
+  ) {
+    return { detected: true, provider: 'Cloudflare 봇 보호 (보안 확인 페이지)' };
+  }
+
+  if (sample.includes('ddos-guard') || serverHdr.includes('ddos-guard')) {
+    if (statusCode === 403 || statusCode === 503 || sample.includes('checking your browser')) {
+      return { detected: true, provider: 'DDoS-Guard 보안 확인' };
+    }
+  }
+
+  if (
+    (statusCode === 403 || statusCode === 429 || statusCode === 503) &&
+    (sample.includes('access denied') || sample.includes('reference #') || sample.includes('akamai') || sample.includes('bot protection') || sample.includes('enable javascript and cookies to continue'))
+  ) {
+    const provider = sample.includes('akamai')
+      ? 'Akamai WAF 접근 차단'
+      : `보안 방화벽/봇 차단 (HTTP ${statusCode})`;
+    return { detected: true, provider };
+  }
+
+  if (statusCode === 403 || statusCode === 429) {
+    return { detected: true, provider: `접근 제한 응답 (HTTP ${statusCode})` };
+  }
+
+  return { detected: false, provider: null };
 }

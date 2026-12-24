@@ -15,12 +15,14 @@ import {
   AD_ELEMENT_SELECTORS,
   aggregateBlockedItems,
   classifyResourceUrl,
+  detectChallengePage,
   fetchSafeUrl,
   normalizeTargetUrl,
   parseCookies,
 } from './server/security.js';
 import { extractHtmlSecuritySignals, runSiteInspection } from './server/inspector.js';
 import { generateSecurityAnalysis } from './server/gemini.js';
+import { fetchYouTubePrivacyView, isYouTubeHost } from './server/youtube.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,12 +109,14 @@ app.get('/api/search', async (req, res) => {
     return;
   }
   const q = parsed.data.q;
+  const rawKp = String(req.query.kp ?? '-1');
+  const kp = rawKp === '1' || rawKp === '-2' ? rawKp : '-1';
   let adsFiltered = 0;
   let trackersRemoved = 0;
 
   try {
-    const iaUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1&kl=kr-kr`;
-    const htmlUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}&kl=kr-kr`;
+    const iaUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(q)}&format=json&no_html=1&skip_disambig=1&kl=kr-kr&kp=${kp}`;
+    const htmlUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}&kl=kr-kr&kp=${kp}`;
 
     const [iaFetch, htmlFetch] = await Promise.all([
       fetchSafeUrl(iaUrl, { accept: 'application/json', timeoutMs: 7000 }).catch(() => null),
@@ -250,6 +254,7 @@ app.get('/api/browse', async (req, res) => {
 
   const adBlockEnabled = req.query.adBlock !== 'false';
   const cookieBlockEnabled = req.query.cookieBlock !== 'false';
+  const strictNoScript = req.query.strictNoScript === 'true';
 
   try {
     const fetched = await fetchSafeUrl(parsed.data.url);
@@ -368,36 +373,90 @@ app.get('/api/browse', async (req, res) => {
     const blockedRaw: Array<{ domain: string; category: 'ad' | 'tracker' | 'cookie' | 'pixel'; reason: string }> = [];
     let scriptsNeutralized = 0;
 
-    // Remove <base> tags so relative URLs don't hijack routing
+    // Remove existing <base> tags, meta refresh, CSP, set-cookie, and permissive referrer meta
     $('base').remove();
-
-    // Strip meta refresh & CSP that would interfere with sandboxed display
     $('meta[http-equiv="refresh" i]').remove();
     $('meta[http-equiv="content-security-policy" i]').remove();
     $('meta[http-equiv="set-cookie" i]').remove();
+    $('meta[name="referrer" i]').remove();
 
-    // Rewrite scripts: strip ads/trackers and neutralize executable JS inside sandbox preview
+    const escapeHtmlAttr = (val: string) =>
+      val.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    const rewriteSrcset = (rawSrcset: string): string => {
+      return rawSrcset
+        .split(',')
+        .map((entry) => {
+          const trimmed = entry.trim();
+          if (!trimmed) return '';
+          const parts = trimmed.split(/\s+/);
+          const urlPart = parts[0];
+          const descriptor = parts.slice(1).join(' ');
+          try {
+            const abs = new URL(urlPart, fetched.finalUrl).toString();
+            return descriptor ? `${abs} ${descriptor}` : abs;
+          } catch {
+            return trimmed;
+          }
+        })
+        .filter(Boolean)
+        .join(', ');
+    };
+
+    // Rewrite scripts: always block ads/trackers; strip all scripts ONLY in strictNoScript mode
     $('script').each((_, el) => {
-      const src = $(el).attr('src');
+      const scriptEl = $(el);
+      const src = scriptEl.attr('src');
       if (src) {
         try {
           const resolved = new URL(src, fetched.finalUrl).toString();
           const cls = classifyResourceUrl(resolved);
           if (cls && ((cls.category === 'ad' && adBlockEnabled) || (cls.category !== 'ad' && cookieBlockEnabled))) {
             blockedRaw.push(cls);
-            $(el).remove();
+            scriptEl.remove();
             return;
           }
+          if (strictNoScript) {
+            scriptsNeutralized += 1;
+            scriptEl.remove();
+            return;
+          }
+          scriptEl.attr('src', resolved);
+          scriptEl.attr('referrerpolicy', 'no-referrer');
+          scriptEl.removeAttr('integrity');
+          scriptEl.removeAttr('crossorigin');
+          return;
         } catch {
-          // ignore
+          if (strictNoScript) {
+            scriptsNeutralized += 1;
+            scriptEl.remove();
+          }
+          return;
         }
       }
-      // Neutralize scripts in safe browser preview to prevent untrusted JS execution / cookie theft
-      scriptsNeutralized += 1;
-      $(el).remove();
+
+      if (strictNoScript) {
+        scriptsNeutralized += 1;
+        scriptEl.remove();
+        return;
+      }
+
+      // Remove inline ad/tracker snippets if cookie/ad blocking enabled
+      const inlineContent = (scriptEl.html() || '').toLowerCase();
+      if (
+        (adBlockEnabled && (inlineContent.includes('adsbygoogle') || inlineContent.includes('googletag.cmd'))) ||
+        (cookieBlockEnabled && (inlineContent.includes('fbq(') || inlineContent.includes('gtag(') || inlineContent.includes('wcs_add') || inlineContent.includes('hotjar')))
+      ) {
+        blockedRaw.push({
+          domain: finalParsed.hostname,
+          category: inlineContent.includes('adsbygoogle') || inlineContent.includes('googletag') ? 'ad' : 'tracker',
+          reason: '인라인 광고/추적 스크립트 차단',
+        });
+        scriptEl.remove();
+      }
     });
 
-    // Strip ad/tracker iframes
+    // Strip ad/tracker iframes; allow safe removal of hidden tracking iframes
     $('iframe').each((_, el) => {
       const src = $(el).attr('src');
       if (!src) {
@@ -434,41 +493,71 @@ app.get('/api/browse', async (req, res) => {
       }
     }
 
-    // Check images for tracking pixels & convert relative URLs to absolute
+    // Check images for tracking pixels & convert relative/lazy URLs to absolute
     $('img').each((_, el) => {
       const img = $(el);
-      const src = img.attr('src') || img.attr('data-src');
-      if (!src) return;
-      try {
-        const resolved = new URL(src, fetched.finalUrl).toString();
-        const w = img.attr('width');
-        const h = img.attr('height');
-        const isTiny = (w === '1' || w === '0') && (h === '1' || h === '0');
-        const cls = classifyResourceUrl(resolved);
-        if (cookieBlockEnabled && (cls || (isTiny && new URL(resolved).hostname !== finalParsed.hostname))) {
-          blockedRaw.push(
-            cls
-              ? { ...cls, category: isTiny ? 'pixel' : cls.category }
-              : { domain: new URL(resolved).hostname, category: 'pixel', reason: '1x1 외부 추적 픽셀 차단' }
-          );
-          img.remove();
-          return;
+      const dataSrc = img.attr('data-src') || img.attr('data-original') || img.attr('data-lazy-src');
+      const rawSrc = img.attr('src');
+      const src = rawSrc && !rawSrc.startsWith('data:image/gif') && !rawSrc.startsWith('data:image/svg')
+        ? rawSrc
+        : dataSrc || rawSrc;
+
+      if (src && !src.startsWith('data:')) {
+        try {
+          const resolved = new URL(src, fetched.finalUrl).toString();
+          const w = img.attr('width');
+          const h = img.attr('height');
+          const isTiny = (w === '1' || w === '0') && (h === '1' || h === '0');
+          const cls = classifyResourceUrl(resolved);
+          if (cookieBlockEnabled && (cls || (isTiny && new URL(resolved).hostname !== finalParsed.hostname))) {
+            blockedRaw.push(
+              cls
+                ? { ...cls, category: isTiny ? 'pixel' : cls.category }
+                : { domain: new URL(resolved).hostname, category: 'pixel', reason: '1x1 외부 추적 픽셀 차단' }
+            );
+            img.remove();
+            return;
+          }
+          img.attr('src', resolved);
+          img.attr('referrerpolicy', 'no-referrer');
+        } catch {
+          // ignore
         }
-        img.attr('src', resolved);
-        img.attr('referrerpolicy', 'no-referrer');
-        img.attr('loading', 'lazy');
+      }
+
+      const srcset = img.attr('srcset');
+      if (srcset) {
+        img.attr('srcset', rewriteSrcset(srcset));
+      }
+    });
+
+    // Rewrite <source srcset> and <video poster>
+    $('source[srcset]').each((_, el) => {
+      const ss = $(el).attr('srcset');
+      if (ss) $(el).attr('srcset', rewriteSrcset(ss));
+    });
+    $('video[poster]').each((_, el) => {
+      const poster = $(el).attr('poster');
+      if (!poster) return;
+      try {
+        $(el).attr('poster', new URL(poster, fetched.finalUrl).toString());
       } catch {
         // ignore
       }
     });
 
-    // Rewrite stylesheet links to absolute URLs
+    // Rewrite stylesheet links & keep preload styles usable
     $('link[href]').each((_, el) => {
       const link = $(el);
       const rel = (link.attr('rel') || '').toLowerCase();
+      const asAttr = (link.attr('as') || '').toLowerCase();
       const href = link.attr('href');
       if (!href) return;
-      if (rel.includes('preload') || rel.includes('preconnect') || rel.includes('dns-prefetch')) {
+      if (rel.includes('preconnect') || rel.includes('dns-prefetch')) {
+        link.remove();
+        return;
+      }
+      if (rel.includes('preload') && asAttr !== 'style' && asAttr !== 'font') {
         link.remove();
         return;
       }
@@ -476,21 +565,28 @@ app.get('/api/browse', async (req, res) => {
         const resolved = new URL(href, fetched.finalUrl).toString();
         link.attr('href', resolved);
         link.attr('referrerpolicy', 'no-referrer');
+        link.removeAttr('integrity');
+        link.removeAttr('crossorigin');
+        if (rel.includes('preload') && asAttr === 'style') {
+          link.attr('rel', 'stylesheet');
+        }
       } catch {
         link.remove();
       }
     });
 
-    // Strip inline event handler attributes (onclick, onerror, onload, etc.)
-    $('*').each((_, el) => {
-      const node = el as { attribs?: Record<string, string> };
-      if (!node.attribs) return;
-      for (const attr of Object.keys(node.attribs)) {
-        if (/^on/i.test(attr)) {
-          $(el).removeAttr(attr);
+    // Strip inline event handler attributes ONLY in strictNoScript mode
+    if (strictNoScript) {
+      $('*').each((_, el) => {
+        const node = el as { attribs?: Record<string, string> };
+        if (!node.attribs) return;
+        for (const attr of Object.keys(node.attribs)) {
+          if (/^on/i.test(attr)) {
+            $(el).removeAttr(attr);
+          }
         }
-      }
-    });
+      });
+    }
 
     // Convert anchor hrefs to absolute URLs and neutralize javascript: links
     $('a[href]').each((_, el) => {
@@ -510,12 +606,6 @@ app.get('/api/browse', async (req, res) => {
       }
     });
 
-    // Neutralize forms inside preview so credentials aren't accidentally posted anywhere
-    $('form').each((_, el) => {
-      $(el).attr('action', '#');
-      $(el).attr('data-wh-form-blocked', 'true');
-    });
-
     // Add blocked cookie records to shield list
     if (cookieBlockEnabled) {
       for (const c of cookies) {
@@ -527,25 +617,55 @@ app.get('/api/browse', async (req, res) => {
       }
     }
 
-    // Inject strict CSP + safe navigation postMessage bridge (runs inside opaque-origin sandbox="allow-scripts" WITHOUT allow-same-origin)
+    // Inject safe navigation postMessage bridge (runs inside opaque-origin sandbox="allow-scripts allow-forms" WITHOUT allow-same-origin)
     const bridgeScript = `<script>
 document.addEventListener('click', function(e) {
   var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
   if (!a) return;
-  var href = a.getAttribute('href');
-  if (!href || href.charAt(0) === '#') return;
-  if (/^https?:\\/\\//i.test(href)) {
+  var raw = a.getAttribute('href') || '';
+  if (!raw || raw.charAt(0) === '#') return;
+  var resolved = a.href || raw;
+  if (/^https?:\\/\\//i.test(resolved)) {
     e.preventDefault();
-    window.parent.postMessage({ type: 'WH_NAVIGATE', url: href }, '*');
+    window.parent.postMessage({ type: 'WH_NAVIGATE', url: resolved }, '*');
   }
-}, true);
-document.addEventListener('submit', function(e) {
-  e.preventDefault();
 }, true);
 </script>`;
 
-    const safetyHead = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https: http:; img-src https: http: data:; font-src https: http: data:; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; form-action 'none';">
-<meta name="referrer" content="no-referrer">`;
+    const baseTag = `<base href="${escapeHtmlAttr(fetched.finalUrl)}">`;
+    const storageShim = strictNoScript ? '' : `<script>
+(function(){
+  try { void window.localStorage; } catch(e) {
+    var makeStore = function(){
+      var m = Object.create(null);
+      return {
+        getItem: function(k){ return Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null; },
+        setItem: function(k, v){ m[k] = String(v); },
+        removeItem: function(k){ delete m[k]; },
+        clear: function(){ m = Object.create(null); },
+        key: function(i){ return Object.keys(m)[i] || null; },
+        get length(){ return Object.keys(m).length; }
+      };
+    };
+    try { Object.defineProperty(window, 'localStorage', { value: makeStore(), configurable: true }); } catch(_) {}
+    try { Object.defineProperty(window, 'sessionStorage', { value: makeStore(), configurable: true }); } catch(_) {}
+  }
+  try {
+    var origPush = history.pushState.bind(history);
+    var origReplace = history.replaceState.bind(history);
+    history.pushState = function(s, t, u){ try { return origPush(s, t, u); } catch(_) {} };
+    history.replaceState = function(s, t, u){ try { return origReplace(s, t, u); } catch(_) {} };
+  } catch(_) {}
+})();
+</script>`;
+    const safetyHead = strictNoScript
+      ? `${baseTag}
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https: http: data:; img-src https: http: data: blob:; font-src https: http: data:; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; form-action 'none';">
+<meta name="referrer" content="no-referrer">`
+      : `${baseTag}
+<meta http-equiv="Content-Security-Policy" content="default-src https: http: data: blob: 'unsafe-inline' 'unsafe-eval'; frame-src 'none'; object-src 'none';">
+<meta name="referrer" content="no-referrer">
+${storageShim}`;
 
     if ($('head').length === 0) {
       $('html').prepend('<head></head>');
@@ -555,6 +675,51 @@ document.addEventListener('submit', function(e) {
       $('html').append('<body></body>');
     }
     $('body').append(bridgeScript);
+
+    // Detect YouTube pages and extract privacy-enhanced feed/watch data
+    const youtubeData = isYouTubeHost(finalParsed)
+      ? await fetchYouTubePrivacyView(finalParsed, fetched.bodyText)
+      : undefined;
+
+    // Extract OG image if present for preview cards
+    let ogImage = $('meta[property="og:image"]').attr('content') || $('meta[name="twitter:image"]').attr('content') || '';
+    if (ogImage && !ogImage.startsWith('http')) {
+      try {
+        ogImage = new URL(ogImage, fetched.finalUrl).toString();
+      } catch {
+        ogImage = '';
+      }
+    }
+
+    // Accurate check for whether the site allows direct cross-origin iframe embedding
+    const xfo = (fetched.headersMap['x-frame-options'] || '').toLowerCase();
+    const cspHeader = (fetched.headersMap['content-security-policy'] || '').toLowerCase();
+    const frameAncestorsMatch = cspHeader.match(/frame-ancestors\s+([^;]+)/i);
+    const frameAncestorsVal = frameAncestorsMatch ? frameAncestorsMatch[1].trim() : '';
+    const blocksFramingByCsp = Boolean(
+      frameAncestorsVal && !frameAncestorsVal.includes('*') && !frameAncestorsVal.includes('https:')
+    );
+    const blocksFraming = xfo.includes('deny') || xfo.includes('sameorigin') || blocksFramingByCsp;
+    const allowsFraming = !blocksFraming;
+
+    const challenge = detectChallengePage(
+      fetched.response.status,
+      fetched.headersMap,
+      fetched.bodyText
+    );
+    const displayTitle = challenge.detected
+      ? `${finalParsed.hostname} (보안 확인 필요)`
+      : title;
+
+    // Detect JS-only CSR/skeleton pages (like Naver/Daum/Google) where opaque sandbox cannot hydrate
+    const visibleBodyTextLen = readerClone('body').text().replace(/\s+/g, ' ').trim().length;
+    const totalScriptTags = (fetched.bodyText.match(/<script\b/gi) || []).length;
+    const isDynamicSpa = !youtubeData && !challenge.detected && !allowsFraming && (
+      (visibleBodyTextLen < 220 && totalScriptTags >= 4) ||
+      (finalParsed.hostname.endsWith('naver.com') && finalParsed.pathname === '/' && visibleBodyTextLen < 400) ||
+      (finalParsed.hostname.endsWith('daum.net') && finalParsed.pathname === '/' && visibleBodyTextLen < 400) ||
+      (visibleBodyTextLen < 120 && readerParagraphs.length === 0)
+    );
 
     const blockedItems = aggregateBlockedItems(blockedRaw);
     const adsBlocked = blockedRaw.filter((i) => i.category === 'ad').length;
@@ -568,8 +733,14 @@ document.addEventListener('submit', function(e) {
       statusCode: fetched.response.status,
       statusText: fetched.response.statusText,
       contentType,
-      title,
+      title: displayTitle,
       description,
+      ogImage: ogImage || undefined,
+      allowsFraming: challenge.detected ? false : allowsFraming,
+      isDynamicSpa,
+      challengeDetected: challenge.detected,
+      challengeProvider: challenge.provider || undefined,
+      youtubeData,
       redirectChain: fetched.redirectChain,
       sanitizedHtml: $.html(),
       publicHtml: fetched.bodyText.slice(0, 220_000),

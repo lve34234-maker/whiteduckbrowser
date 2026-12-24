@@ -13,7 +13,7 @@ interface BrowserHomeViewProps {
     pagesScanned: number;
   };
   preferences: ShieldPreferences;
-  onTogglePreference: (key: keyof ShieldPreferences) => void;
+  onTogglePreference: (key: 'adBlockEnabled' | 'cookieBlockEnabled' | 'strictNoScript' | 'safeReaderDefault') => void;
 }
 
 const QUICK_SITES = [

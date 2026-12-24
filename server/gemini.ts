@@ -190,6 +190,9 @@ export async function generateSecurityAnalysis(inspection: InspectResponse): Pro
     system_instruction: systemInstruction,
     input: `다음 웹사이트의 수동 보안 점검 결과를 바탕으로 한국어 상세 보안 취약점 및 보완 리포트를 JSON으로 작성해 주세요.\n\n${JSON.stringify(sanitizedSnapshot, null, 2)}`,
     store: false,
+    generation_config: {
+      thinking_level: 'minimal',
+    },
     response_format: {
       type: 'text',
       mime_type: 'application/json',
