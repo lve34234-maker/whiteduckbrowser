@@ -1,0 +1,6 @@
+{
+  "name": "WhiteHat Browser — 화이트햇 보안 브라우저",
+  "description": "DuckDuckGo 검색 API 기반 광고·쿠키 추적 방지 브라우저, IP·도메인 요약 대시보드, 그리고 Gemini AI 한글 취약점·보완 진단 리포트를 제공합니다.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
